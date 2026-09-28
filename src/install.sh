@@ -7,20 +7,42 @@ set -Eeuo pipefail
 : "${MLB:=""}"               # Board serial
 : "${MAC:=""}"               # MAC address
 : "${UUID:=""}"              # Unique ID
+: "${VERSION:=""}"           # OSX Version
 : "${WIDTH:="1920"}"         # Horizontal
 : "${HEIGHT:="1080"}"        # Vertical
-: "${VERSION:="13"}"         # OSX Version
 : "${MODEL:="iMacPro1,1"}"   # Device model
+: "${MANUAL:="Y"}"            # Manual installation
 
-BASE_IMG_ID="InstallMedia"
-BASE_IMG="$STORAGE/base.dmg"
-BASE_VERSION="$STORAGE/$PROCESS.version"
+# Sanitize variables
+SN=$(strip "$SN")
+MLB=$(strip "$MLB")
+MAC=$(strip "$MAC")
+UUID=$(strip "$UUID")
+MODEL=$(strip "$MODEL")
+WIDTH=$(strip "$WIDTH")
+HEIGHT=$(strip "$HEIGHT")
+
+BASE_IMG="$STORAGE/setup.dmg"
+
+# Fixed setup values for the unattended-install proof. These are intentionally
+# not environment variables yet; locale settings will be implemented only
+# after the basic zero-click path has been proven.
+SETUP_USERNAME="admin"
+SETUP_PASSWORD="admin"
+SETUP_AUTOLOGIN="Y"
+SETUP_LANGUAGE="en-US"
+SETUP_REGION="US"
+SETUP_KEYBOARD="U.S."
+SETUP_TIMEZONE="Etc/UTC"
 
 function getRandom() {
+
   local length="${1}"
   local result=""
   local chars=("0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "A" "B" "C" "D" "E" "F")
 
+  # Apple recovery requests require opaque hexadecimal nonce fields; they
+  # are session tokens rather than persistent machine identity.
   for ((i=0; i<length; i++)); do
       result+="${chars[$((RANDOM % 16))]}"
   done
@@ -29,201 +51,341 @@ function getRandom() {
   return 0
 }
 
-function downloadImage() {
-  local info=""
+checkDownloadSize() {
+
+  local file="$1"
+  local expected="$2"
+  local actual
+
+  if [ -z "$expected" ]; then
+    warn "Could not determine expected recovery image size."
+    return 0
+  fi
+
+  if ! actual=$(stat -c%s -- "$file" 2>/dev/null); then
+    error "Failed to determine downloaded recovery image size."
+    return 1
+  fi
+
+  if (( actual != expected )); then
+    error "Downloaded recovery image is incomplete: got $(formatBytes "$actual"), expected $(formatBytes "$expected")."
+    return 1
+  fi
+
+  return 0
+}
+
+function download() {
+
+  local info
   local dest="$1"
   local board="$2"
   local version="$3"
+  local connections="${4:-1}"
   local type="latest"
-  local appleSession=""
-  local downloadLink=""
-  local downloadSession=""
+  local appleSession
+  local downloadLink
+  local downloadSession
+  local log expected
   local mlb="00000000000000000"
-  local rc total size progress
+  local reason response
 
   local msg="Downloading macOS ${version^}"
   info "$msg recovery image..." && html "$msg..."
 
-  appleSession=$(curl --disable -v -H "Host: osrecovery.apple.com" \
-                           -H "Connection: close" \
-                           -A "InternetRecovery/1.0" https://osrecovery.apple.com/ 2>&1 | tr ';' '\n' | awk -F'session=|;' '{print $2}' | grep 1)
-  info=$(curl --disable -s -X POST -H "Host: osrecovery.apple.com" \
-                           -H "Connection: close" \
-                           -A "InternetRecovery/1.0" \
-                           -b "session=\"${appleSession}\"" \
-                           -H "Content-Type: text/plain" \
-                           -d $'cid='"$(getRandom 16)"$'\nsn='"${mlb}"$'\nbid='"${board}"$'\nk='"$(getRandom 64)"$'\nfg='"$(getRandom 64)"$'\nos='"${type}" \
-                           https://osrecovery.apple.com/InstallationPayload/RecoveryImage | tr ' ' '\n')
+  # The initial request exists only to obtain Apple's recovery-session cookie
+  # from the verbose response headers.
+  appleSession=$(curl --disable --max-time 30 -v -H "Host: osrecovery.apple.com" \
+                      -H "Connection: close" \
+                      -A "InternetRecovery/1.0" https://osrecovery.apple.com/ 2>&1 | tr ';' '\n' | awk -F'session=|;' '/session=/ {print $2; exit}' || :)
 
-  downloadLink=$(echo "$info" | grep 'oscdn' | grep 'dmg')
-  downloadSession=$(echo "$info" | grep 'expires' | grep 'dmg')
+  if [ -z "$appleSession" ]; then
+    error "Failed to obtain Apple recovery session."
+    return 1
+  fi
 
-  if [ -z "$downloadLink" ] || [ -z "$downloadSession" ]; then
+  log=$(mktemp)
+  response=$(mktemp)
 
-    local code="99"
-    msg="Failed to connect to the Apple servers, reason:"
+  # Submit the board identifier and fresh request nonces while capturing both
+  # Apple's text response and curl's diagnostic output separately.
+  if curl --disable --max-time 60 --silent --show-error --fail-with-body \
+      --request POST \
+      --header "Host: osrecovery.apple.com" \
+      --header "Connection: close" \
+      --user-agent "InternetRecovery/1.0" \
+      --cookie "session=\"${appleSession}\"" \
+      --header "Content-Type: text/plain" \
+      --data $'cid='"$(getRandom 16)"$'\nsn='"${mlb}"$'\nbid='"${board}"$'\nk='"$(getRandom 64)"$'\nfg='"$(getRandom 64)"$'\nos='"${type}" \
+      --output "$response" \
+      https://osrecovery.apple.com/InstallationPayload/RecoveryImage \
+      2>"$log"; then
+    local code=0
+  else
+    local code=$?
+  fi
 
-    curl --silent --max-time 10 --output /dev/null --fail -H "Host: osrecovery.apple.com" -H "Connection: close" -A "InternetRecovery/1.0" https://osrecovery.apple.com/ || {
-      code="$?"
-    }
+  # Apple's response is space-delimited key/value text. Splitting it into
+  # records makes the image URL and expiring asset token selectable below.
+  info=$(tr ' ' '\n' < "$response")
+  reason=$(sed -En 's/^curl: \([0-9]+\) //p' "$log" | tail -n 1)
 
-    case "${code,,}" in
-      "6" ) error "$msg could not resolve host!" ;;
-      "7" ) error "$msg no internet connection available!" ;;
-      "28" ) error "$msg connection timed out!" ;;
-      "99" )
-        [ -n "$info" ] && echo "$info" && echo
-        error "$msg unknown error" ;;
-      *) error "$msg $code" ;;
-    esac
+  rm -f "$response" "$log"
+
+  if (( code != 0 )); then
+
+    msg="Failed to connect to the Apple servers"
+
+    if [ -n "$reason" ]; then
+      error "$msg: ${reason%.}."
+    else
+      error "$msg with exit status $code."
+    fi
 
     return 1
   fi
 
-  # Check if running with interactive TTY or redirected to docker log
-  if [ -t 1 ]; then
-    progress="--progress=bar:noscroll"
+  # The recovery response supplies the CDN URL and its expiring token as
+  # separate records; both are required for the authenticated download.
+  downloadLink=$(echo "$info" | grep 'oscdn' | grep 'dmg' | head -n 1 || :)
+  downloadSession=$(echo "$info" | grep 'expires' | grep 'dmg' | head -n 1 || :)
+
+  if [ -z "$downloadLink" ] || [ -z "$downloadSession" ]; then
+
+    [ -n "$info" ] && echo "$info" && echo
+    error "The Apple servers returned an unexpected response."
+
+    return 1
+  fi
+
+  # Content-Length is optional validation metadata. The DMG format checks
+  # below remain authoritative when the CDN omits it.
+  expected=$(curl --disable -fsSI \
+    -H "Host: oscdn.apple.com" \
+    -H "Connection: close" \
+    -A "InternetRecovery/1.0" \
+    -H "Cookie: AssetToken=${downloadSession}" \
+    "$downloadLink" \
+    | awk 'tolower($1) == "content-length:" {gsub("\r","",$2); print $2; exit}' || :)
+
+  # Each attempt uses a newly issued Apple download session, so do not
+  # resume a partial download created with an older session.
+  rm -f -- "$dest" "$dest.aria2"
+
+  if downloadToFile \
+      "$downloadLink" \
+      "$dest" \
+      "$msg" \
+      "${expected:-0}" \
+      "$connections" \
+      "N" \
+      --header "Host: oscdn.apple.com" \
+      --header "Connection: close" \
+      --user-agent "InternetRecovery/1.0" \
+      --header "Cookie: AssetToken=${downloadSession}"; then
+    local rc=0
   else
-    progress="--progress=dot:giga"
+    local rc=$?
   fi
 
-  rm -f "$dest"
-  /run/progress.sh "$dest" "0" "$msg ([P])..." &
-
-  { wget "$downloadLink" -O "$dest" -q --header "Host: oscdn.apple.com" --header "Connection: close" --header "User-Agent: InternetRecovery/1.0" --header "Cookie: AssetToken=${downloadSession}" --timeout=30 --no-http-keep-alive --show-progress "$progress"; rc=$?; } || :
-
-  fKill "progress.sh"
-
-  if (( rc == 0 )) && [ -f "$dest" ]; then
-    total=$(stat -c%s "$dest")
-    size=$(formatBytes "$total")
-    if [ "$total" -lt 100000 ]; then
-      error "Invalid recovery image, file is only $size ?" && return 1
-    fi
-    html "Download finished successfully..."
-    return 0
+  if (( rc != 0 )); then
+    rm -f -- "$dest" "$dest.aria2"
+    return "$rc"
   fi
 
-  msg="Failed to download $downloadLink"
-  (( rc == 3 )) && error "$msg , cannot write file (disk full?)" && return 1
-  (( rc == 4 )) && error "$msg , network failure!" && return 1
-  (( rc == 8 )) && error "$msg , server issued an error response!" && return 1
+  if ! checkDownloadSize "$dest" "$expected"; then
+    rm -f -- "$dest" "$dest.aria2"
+    return 1
+  fi
 
-  error "$msg , reason: $rc"
-  return 1
+  if ! checkDmgImage "$dest"; then
+    rm -f -- "$dest" "$dest.aria2"
+    return 1
+  fi
+
+  return 0
 }
 
-download() {
+install() {
 
-  local board
   local version="$1"
+  local dest="$2"
 
+  local file="$STORAGE/tmp/recovery.dmg"
+
+  # Apple recovery catalogs are selected by board identifier, so each macOS
+  # generation maps to a model known to receive that release.
   case "${version,,}" in
+    "tahoe" | "26"* | "16"* )
+      local board="Mac-CFF7D910A743CAAF" ;;
     "sequoia" | "15"* )
-      board="Mac-937A206F2EE63C01" ;;
+      local board="Mac-937A206F2EE63C01" ;;
     "sonoma" | "14"* )
-      board="Mac-827FAC58A8FDFA22" ;;
+      local board="Mac-827FAC58A8FDFA22" ;;
     "ventura" | "13"* )
-      board="Mac-4B682C642B45593E" ;;
+      local board="Mac-4B682C642B45593E" ;;
     "monterey" | "12"* )
-      board="Mac-B809C3757DA9BB8D" ;;
+      local board="Mac-B809C3757DA9BB8D" ;;
     "bigsur" | "big-sur" | "11"* )
-      board="Mac-2BD1B31983FE1663" ;;
+      local board="Mac-2BD1B31983FE1663" ;;
     "catalina" | "10"* )
-      board="Mac-00BE6ED71E35EB86" ;;
+      local board="Mac-00BE6ED71E35EB86" ;;
     *)
       error "Unknown VERSION specified, value \"${version}\" is not recognized!"
       return 1 ;;
   esac
 
-  if [ -f "/boot.dmg" ]; then
-    cp "/boot.dmg" "$BASE_IMG"
-  else
-    local file="/BaseSystem.dmg"
-    ! downloadImage "$file" "$board" "$version" && exit 60
-    mv -f "$file" "$BASE_IMG"
+  rm -f "$dest" "$dest.tmp"
+
+  if ! makeDir "$STORAGE"; then
+    error "Failed to create directory \"$STORAGE\" !"
+    return 1
   fi
 
-  echo "$version" > "$BASE_VERSION"
+  if ! makeDir "$STORAGE/tmp"; then
+    error "Failed to create directory \"$STORAGE/tmp\" !"
+    return 1
+  fi
+
+  # New recovery media invalidates cached firmware state that may still point
+  # at an older installer or incompatible boot entry.
+  find "$STORAGE" -maxdepth 1 -type f \( -iname '*.rom' -or -iname '*.vars' \) -delete
+
+  rm -f -- "$file" "$file.aria2"
+
+  # Try a multi-connection recovery download first.
+  if download "$file" "$board" "$version" "${CONNECTIONS:-1}"; then
+    local rc=0
+  else
+    local rc=$?
+  fi
+
+  if (( rc != 0 )); then
+
+    # Status 2 represents deterministic download validation failure, so a
+    # second transport attempt cannot recover it.
+    if (( rc == 2 )); then
+      rm -f -- "$file" "$file.aria2"
+      exit 60
+    fi
+
+    delay 5
+
+    # Obtain a fresh Apple session and retry with single-connection Wget.
+    if ! download "$file" "$board" "$version" "1"; then
+      rm -f -- "$file" "$file.aria2"
+      exit 60
+    fi
+
+  fi
+
+  if enabled "$MANUAL"; then
+
+    if ! mv -f "$file" "$dest"; then
+      error "Failed to save recovery image to $dest."
+      return 1
+    fi
+
+  else
+
+    if ! prepareAutomatedRecovery "$file" "$dest"; then
+      rm -f -- "$file" "$file.aria2"
+      return 1
+    fi
+
+  fi
+
+  rm -f -- "$file" "$file.aria2"
   return 0
 }
 
 generateID() {
 
-  local file="$STORAGE/$PROCESS.id"
+  # Machine identity must remain stable across restarts because OpenCore,
+  # macOS activation, and the generated network identity all depend on it.
+  restoreState UUID "id" || return 1
 
   [ -n "$UUID" ] && return 0
-  [ -s "$file" ] && UUID=$(<"$file")
-  UUID="${UUID//[![:print:]]/}"
-  [ -n "$UUID" ] && return 0
 
-  UUID=$(cat /proc/sys/kernel/random/uuid 2> /dev/null || uuidgen --random)
+  UUID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen --random) || return 1
   UUID="${UUID^^}"
   UUID="${UUID//[![:print:]]/}"
-  echo "$UUID" > "$file"
+
+  [ -z "$UUID" ] && return 1
+
+  writeState "id" "$UUID" || return 1
 
   return 0
 }
 
 generateAddress() {
 
-  local file="$STORAGE/$PROCESS.mac"
+  restoreState MAC "mac" || return 1
 
   [ -n "$MAC" ] && return 0
-  [ -s "$file" ] && MAC=$(<"$file")
-  MAC="${MAC//[![:print:]]/}"
-  [ -n "$MAC" ] && return 0
 
-  # Generate Apple MAC address based on Docker container ID in hostname
-  MAC=$(echo "$HOST" | md5sum | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*$/00:16:cb:\3:\4:\5/')
-  MAC="${MAC^^}" 
-  echo "$MAC" > "$file"
+  # Derive a stable address from the UUID while retaining the Apple-assigned
+  # 00:16:CB prefix expected by the generated OpenCore identity.
+  # Generate Apple MAC address based on UUID value
+  MAC=$(echo "$UUID" | md5sum | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*$/00:16:cb:\3:\4:\5/')
+  MAC="${MAC^^}"
+
+  writeState "mac" "$MAC" || return 1
 
   return 0
 }
 
 generateSerial() {
 
-  local file="$STORAGE/$PROCESS.sn"
-  local file2="$STORAGE/$PROCESS.mlb"
+  local generated generatedSN generatedMLB
+
+  restoreState SN "sn" || return 1
+  restoreState MLB "mlb" || return 1
 
   [ -n "$SN" ] && [ -n "$MLB" ] && return 0
-  [ -s "$file" ] && SN=$(<"$file")
-  [ -s "$file2" ] && MLB=$(<"$file2")
-  SN="${SN//[![:print:]]/}"
-  MLB="${MLB//[![:print:]]/}"
-  [ -n "$SN" ] && [ -n "$MLB" ] && return 0
 
-  # Generate unique serial numbers for machine
-  SN=$(/usr/local/bin/macserial --num 1 --model "${MODEL}" 2>/dev/null)
+  # Generate a serial pair and use only the values that are still missing,
+  # preserving any serial or board serial supplied by the user or restored from state.
+  generated=$(/usr/local/bin/macserial --num 1 --model "${MODEL}" 2>/dev/null)
 
-  SN="${SN##*$'\n'}"
-  [[ "$SN" != *" | "* ]] && error "$SN" && return 1
+  generated="${generated##*$'\n'}"
+  [[ "$generated" != *" | "* ]] && error "$generated" && return 1
 
-  MLB=${SN#*|}
-  MLB="${MLB#"${MLB%%[![:space:]]*}"}"
-  SN="${SN%%|*}"
-  SN="${SN%"${SN##*[![:space:]]}"}"
+  generatedMLB=${generated#*|}
+  generatedMLB="${generatedMLB#"${generatedMLB%%[![:space:]]*}"}"
+  generatedSN="${generated%%|*}"
+  generatedSN="${generatedSN%"${generatedSN##*[![:space:]]}"}"
 
-  echo "$SN" > "$file"
-  echo "$MLB" > "$file2"
+  [ -n "$SN" ] || SN="$generatedSN"
+  [ -n "$MLB" ] || MLB="$generatedMLB"
+
+  writeState "sn" "$SN" || return 1
+  writeState "mlb" "$MLB" || return 1
 
   return 0
 }
 
-if [ ! -f "$BASE_IMG" ] || [ ! -s "$BASE_IMG" ]; then
-  ! download "$VERSION" && exit 34
+VERSION=$(strip "$VERSION")
+
+if [ -z "$VERSION" ]; then
+
+  VERSION="14"
+  warn "no value specified for the VERSION variable, defaulting to \"${VERSION}\"."
+
 fi
 
-STORED_VERSION=""
-if [ -f "$BASE_VERSION" ]; then
-  STORED_VERSION=$(<"$BASE_VERSION")
-  STORED_VERSION="${STORED_VERSION//[![:print:]]/}"
+# Use version-specific storage so each macOS version has its own folder.
+# Switching VERSION selects the corresponding existing installation without
+# overwriting existing disks or redownloading the installation media again.
+if [ ! -s "$BASE_IMG" ] && ! hasDisk; then
+  STORAGE="$STORAGE/${VERSION,,}"
+  BASE_IMG="$STORAGE/setup.dmg"
 fi
 
-if [ "$VERSION" != "$STORED_VERSION" ]; then
-  info "Different version detected, switching base image from \"$STORED_VERSION\" to \"$VERSION\""
-  ! download "$VERSION" && exit 34
+# Recovery media is required only while the primary disk is absent or blank.
+if [ ! -s "$BASE_IMG" ] && ! hasData; then
+  install "$VERSION" "$BASE_IMG" || exit 34
+  setOwner "$BASE_IMG" || warn "failed to set the owner for \"$BASE_IMG\" !"
 fi
 
 if ! generateID; then
@@ -238,7 +400,36 @@ if ! generateAddress; then
   error "Failed to generate MAC address!" && exit 37
 fi
 
-DISK_OPTS="-device virtio-blk-pci,drive=${BASE_IMG_ID},bus=pcie.0,addr=0x6"
-DISK_OPTS+=" -drive file=$BASE_IMG,id=$BASE_IMG_ID,format=dmg,cache=unsafe,readonly=on,if=none"
+INSTALL_STATE_DIR="$QEMU_DIR/installstate"
+rm -rf "$INSTALL_STATE_DIR"
+
+if [ -s "$BASE_IMG" ] && ! enabled "$MANUAL"; then
+
+  if ! makeDir "$STORAGE/tmp"; then
+    error "Failed to create temporary installation directory."
+    exit 34
+  fi
+
+  if ! prepareInstallationState "$INSTALL_STATE_DIR"; then
+    exit 34
+  fi
+
+fi
+
+# All installation preparation is complete at this point. Nothing below needs
+# persistent scratch data, so never carry version-specific tmp files into QEMU.
+if ! rm -rf "$STORAGE/tmp"; then
+  error "Failed to remove temporary installation files."
+  exit 34
+fi
+
+DISK_OPTS=""
+
+# OpenCore uses PCI 0x5. The generic disk layer attaches setup.dmg at 0x6,
+# while the state/log share is pinned at 0x7 and managed disks use 0xA-0xF.
+if [ -s "$BASE_IMG" ] && ! enabled "$MANUAL"; then
+  DISK_OPTS="-fsdev local,id=installstatefs,path=$INSTALL_STATE_DIR,security_model=none"
+  DISK_OPTS+=" -device virtio-9p-pci,id=installstate9p,fsdev=installstatefs,mount_tag=installstate,bus=pcie.0,addr=0x7"
+fi
 
 return 0

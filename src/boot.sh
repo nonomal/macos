@@ -2,142 +2,428 @@
 set -Eeuo pipefail
 
 # Docker environment variables
-: "${BOOT_MODE:="macos"}"  # Boot mode
-: "${SECURE:="off"}"       # Secure boot
+: "${SMM:=""}"             # Enable SMM
+: "${LOGO:=""}"            # Enable logo
+: "${CLEAR:=""}"           # Clear NVRAM
+: "${PICKER:="N"}"         # Show picker
 
 BOOT_DESC=""
 BOOT_OPTS=""
 OVMF="/usr/share/OVMF"
 
-case "${HEIGHT,,}" in
-  "1080" )
-    DEST="$PROCESS"
-    ROM="OVMF_CODE.fd"
-    VARS="OVMF_VARS-1920x1080.fd"
-    ;;
-  "768" )
-    DEST="${PROCESS}_hd"
-    ROM="OVMF_CODE.fd"
-    VARS="OVMF_VARS-1024x768.fd"
-    ;;
-  *)
-    ROM="OVMF_CODE.fd"
-    VARS="OVMF_VARS.fd"
-    DEST="${PROCESS}_${HEIGHT}"
-    ;;
-esac
+selectOvmfFiles() {
 
-BOOT_OPTS+=" -smbios type=2"
-BOOT_OPTS+=" -rtc base=utc,base=localtime"
-BOOT_OPTS+=" -global ICH9-LPC.disable_s3=1"
-BOOT_OPTS+=" -global ICH9-LPC.disable_s4=1"
-BOOT_OPTS+=" -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"
+  # OVMF variable templates contain resolution-specific GOP settings.
+  # Keep their persistent filenames separate when HEIGHT changes.
+  case "${HEIGHT,,}" in
+    "1080" )
+      DEST="$PROCESS"
+      ROM="OVMF_CODE.fd"
+      VARS="OVMF_VARS-1920x1080.fd"
+      ;;
+    "768" )
+      DEST="${PROCESS}_hd"
+      ROM="OVMF_CODE.fd"
+      VARS="OVMF_VARS-1024x768.fd"
+      ;;
+    *)
+      ROM="OVMF_CODE.fd"
+      VARS="OVMF_VARS.fd"
+      DEST="${PROCESS}_${HEIGHT}"
+      ;;
+  esac
 
-osk=$(echo "bheuneqjbexolgurfrjbeqfthneqrqcyrnfrqbagfgrny(p)NccyrPbzchgreVap" | tr 'A-Za-z' 'N-ZA-Mn-za-m')
-BOOT_OPTS+=" -device isa-applesmc,osk=$osk"
+  DEST="$STORAGE/$DEST"
+  return 0
+}
 
-# OVMF
-DEST="$STORAGE/$DEST"
+prepareUefiRom() {
 
-if [ ! -s "$DEST.rom" ] || [ ! -f "$DEST.rom" ]; then
-  [ ! -s "$OVMF/$ROM" ] || [ ! -f "$OVMF/$ROM" ] && error "UEFI boot file ($OVMF/$ROM) not found!" && exit 44
-  cp "$OVMF/$ROM" "$DEST.rom"
-fi
+  if [ -e "$DEST.rom" ] && [ ! -f "$DEST.rom" ]; then
+    error "UEFI boot path \"$DEST.rom\" is not a regular file!"
+    exit 44
+  fi
 
-if [ ! -s "$DEST.vars" ] || [ ! -f "$DEST.vars" ]; then
-  [ ! -s "$OVMF/$VARS" ] || [ ! -f "$OVMF/$VARS" ]&& error "UEFI vars file ($OVMF/$VARS) not found!" && exit 45
-  cp "$OVMF/$VARS" "$DEST.vars"
-fi
+  # Reuse the prepared firmware across restarts; CLEAR deliberately removes
+  # it when the logo or firmware state needs to be regenerated.
+  [ -s "$DEST.rom" ] && return 0
 
-BOOT_OPTS+=" -drive if=pflash,format=raw,readonly=on,file=$DEST.rom"
-BOOT_OPTS+=" -drive if=pflash,format=raw,file=$DEST.vars"
+  local rom="$OVMF/$ROM"
+  [ ! -s "$rom" ] && error "UEFI boot file ($rom) not found!" && exit 44
 
-IMG="$STORAGE/boot.img"
+  local logo="/var/www/img/${PROCESS,,}.bmp"
+  [ ! -s "$logo" ] && logo="/var/www/img/qemu.bmp"
 
-if [ ! -f "$IMG" ]; then
+  if ! disabled "$LOGO" && [ ! -s "$logo" ]; then
+    LOGO="N"
+    warn "boot logo file ($logo) not found!"
+  fi
 
-  FILE="OpenCore.img"
-  IMG="/tmp/$FILE"
-  rm -f "$IMG"
+  # Publish through a temporary file so a failed logo patch cannot replace
+  # the last usable firmware image.
+  rm -f "$DEST.tmp"
 
-  # OpenCoreBoot
+  if ! disabled "$LOGO" &&
+     ! /run/boot-logo "$logo" "$rom" --output "$DEST.tmp" -q; then
+    warn "failed to add custom logo ($logo) to UEFI firmware!"
+    rm -f "$DEST.tmp"
+  fi
+
+  if [[ ! -f "$DEST.tmp" ]] && ! cp "$rom" "$DEST.tmp"; then
+    rm -f "$DEST.tmp"
+    error "Failed to copy UEFI boot file to $DEST.tmp" && exit 44
+  fi
+
+  if ! mv "$DEST.tmp" "$DEST.rom"; then
+    rm -f "$DEST.tmp"
+    error "Failed to move UEFI boot file to $DEST.rom" && exit 44
+  fi
+
+  setOwner "$DEST.rom" || warn "failed to set the owner for \"$DEST.rom\" !"
+
+  return 0
+}
+
+prepareUefiVars() {
+
+  if [ -e "$DEST.vars" ] && [ ! -f "$DEST.vars" ]; then
+    error "UEFI vars path \"$DEST.vars\" is not a regular file!"
+    exit 44
+  fi
+
+  # The writable NVRAM store carries firmware and OpenCore boot state across
+  # restarts, so initialize it only when no persistent copy exists.
+  [ -s "$DEST.vars" ] && return 0
+
+  local vars="$OVMF/$VARS"
+  [ ! -s "$vars" ] && error "UEFI vars file ($vars) not found!" && exit 45
+
+  # Build the initial variable store atomically for the same reason as the
+  # firmware code image above.
+  rm -f "$DEST.tmp"
+
+  if ! cp "$vars" "$DEST.tmp"; then
+    rm -f "$DEST.tmp"
+    error "Failed to copy UEFI vars file to $DEST.tmp" && exit 45
+  fi
+
+  if ! mv "$DEST.tmp" "$DEST.vars"; then
+    rm -f "$DEST.tmp"
+    error "Failed to move UEFI vars file to $DEST.vars" && exit 45
+  fi
+
+  setOwner "$DEST.vars" || warn "failed to set the owner for \"$DEST.vars\" !"
+
+  return 0
+}
+
+clearNvram() {
+
+  enabled "${CLEAR:-}" || return 0
+
+  # Clear NVRAM (helps to fix corruptions)
+  rm -f "$DEST.rom" "$DEST.vars"
+
+  return 0
+}
+
+addOvmfOptions() {
+
+  # OVMF code is immutable, while the separate variable store must remain
+  # writable for boot entries and runtime firmware settings.
+  BOOT_OPTS+=" -drive if=pflash,format=raw,readonly=on,file=$DEST.rom"
+  BOOT_OPTS+=" -drive if=pflash,format=raw,file=$DEST.vars"
+
+  return 0
+}
+
+openCoreSource() {
+
+  local flavour="release"
+  enabled "$OPENCORE_DEBUG" && flavour="debug"
+
+  echo "/opencore/$flavour/EFI"
+  return 0
+}
+
+extractOpenCore() {
+
   ISO="/opencore.iso"
   OUT="/tmp/extract"
 
-  rm -rf "$OUT"
-  mkdir -p "$OUT"
+  local source template
+  source=$(openCoreSource)
+  template="$OUT/template/EFI_RELEASE/EFI"
 
-  msg="Building boot image"
+  rm -rf "$OUT"
+  mkdir -p "$OUT/template"
+
+  msg="Extracting OpenCore boot image"
   info "$msg..." && html "$msg..."
 
-  [ ! -f "$ISO" ] && gzip -dk "$ISO.gz"
+  if [ ! -d "$source" ]; then
+    error "Could not find official OpenCore EFI tree \"$source\"." && exit 10
+  fi
 
-  if [ ! -f "$ISO" ] || [ ! -s "$ISO" ]; then
+  if [ ! -s "$ISO" ]; then
     error "Could not find image file \"$ISO\"." && exit 10
   fi
 
-  START=$(sfdisk -l "$ISO" | grep -i -m 1 "EFI System" | awk '{print $2}')
-  mcopy -bspmQ -i "$ISO@@${START}S" ::EFI "$OUT"
+  if ! 7z x "$ISO" -o"$OUT/template" > /dev/null; then
+    error "Failed to extract archive!" && exit 11
+  fi
 
-  CFG="$OUT/EFI/OC/config.plist"
+  if [ ! -d "$template/OC/ACPI" ] ||
+     [ ! -d "$template/OC/Kexts" ] ||
+     [ ! -d "$template/OC/Resources" ]; then
+    error "LongQT OpenCore template does not contain the expected EFI_RELEASE tree!" && exit 12
+  fi
+
+  EFI_DIR="$OUT/EFI"
+  cp -a "$source" "$EFI_DIR"
+
+  # Never mix old OpenCore executables/drivers with the official tree.
+  # Only carry over VM-specific data that OpenCore itself does not provide.
+  rm -rf "$EFI_DIR/OC/ACPI" "$EFI_DIR/OC/Kexts" "$EFI_DIR/OC/Resources"
+  cp -a "$template/OC/ACPI" "$EFI_DIR/OC/"
+  cp -a "$template/OC/Kexts" "$EFI_DIR/OC/"
+  cp -a "$template/OC/Resources" "$EFI_DIR/OC/"
+
+  CFG="$EFI_DIR/OC/config.plist"
+
+  return 0
+}
+
+checkOpenCoreFiles() {
+
+  if [ ! -s "$EFI_DIR/BOOT/BOOTx64.efi" ]; then
+    error "Missing OpenCore BOOTx64.efi!" && exit 12
+  fi
+
+  if [ ! -s "$EFI_DIR/OC/OpenCore.efi" ]; then
+    error "Missing OpenCore.efi!" && exit 12
+  fi
+
+  if [ ! -d "$EFI_DIR/OC/Drivers" ]; then
+    error "Missing OpenCore Drivers directory!" && exit 12
+  fi
+
+  if [ ! -d "$EFI_DIR/OC/Kexts" ]; then
+    error "Missing OpenCore Kexts directory!" && exit 12
+  fi
+
+  if [ ! -d "$EFI_DIR/OC/Resources" ]; then
+    error "Missing OpenCore Resources directory!" && exit 12
+  fi
+
+  return 0
+}
+
+configureOpenCorePlist() {
+
+  local brom plist
 
   PLIST="/assets/config.plist"
-  [ -f "/config.plist" ] && PLIST="/config.plist"
+  [ -f "/custom.plist" ] && PLIST="/custom.plist"
 
   cp "$PLIST" "$CFG"
 
+  # Update machine details
+  # OpenCore stores ROM as six raw MAC bytes in plist data rather than as a
+  # colon-delimited string.
   ROM="${MAC//[^[:alnum:]]/}"
   ROM="${ROM,,}"
-  BROM=$(echo "$ROM" | xxd -r -p | base64)
-  RESOLUTION="${WIDTH}x${HEIGHT}@32"
+  brom=$(echo "$ROM" | xxd -r -p | base64)
+  local resolution="${WIDTH}x${HEIGHT}@32"
+  local generic="/plist/dict/key[.='PlatformInfo']/following-sibling::dict[1]/key[.='Generic']/following-sibling::dict[1]"
+  local output="/plist/dict/key[.='UEFI']/following-sibling::dict[1]/key[.='Output']/following-sibling::dict[1]"
+  local boot="/plist/dict/key[.='Misc']/following-sibling::dict[1]/key[.='Boot']/following-sibling::dict[1]"
+  local debug="/plist/dict/key[.='Misc']/following-sibling::dict[1]/key[.='Debug']/following-sibling::dict[1]"
 
-  sed -r -i -e 's|<data>m7zhIYfl</data>|<data>'"${BROM}"'</data>|g' "$CFG"
-  sed -r -i -e 's|<string>iMacPro1,1</string>|<string>'"${MODEL}"'</string>|g' "$CFG"
-  sed -r -i -e 's|<string>C02TM2ZBHX87</string>|<string>'"${SN}"'</string>|g' "$CFG"
-  sed -r -i -e 's|<string>C02717306J9JG361M</string>|<string>'"${MLB}"'</string>|g' "$CFG"
-  sed -r -i -e 's|<string>1920x1080@32</string>|<string>'"${RESOLUTION}"'</string>|g' "$CFG"
-  sed -r -i -e 's|<string>007076A6-F2A2-4461-BBE5-BAD019F8025A</string>|<string>'"${UUID}"'</string>|g' "$CFG"
+  xmlstarlet ed -P -L \
+    -u "$generic/key[.='ROM']/following-sibling::data[1]" -v "$brom" \
+    -u "$generic/key[.='SystemProductName']/following-sibling::string[1]" -v "$MODEL" \
+    -u "$generic/key[.='SystemSerialNumber']/following-sibling::string[1]" -v "$SN" \
+    -u "$generic/key[.='MLB']/following-sibling::string[1]" -v "$MLB" \
+    -u "$generic/key[.='SystemUUID']/following-sibling::string[1]" -v "$UUID" \
+    -u "$output/key[.='Resolution']/following-sibling::string[1]" -v "$resolution" \
+    "$CFG"
 
-  # Build image
-
-  MB=256
-  CLUSTER=4
-  START=2048
-  SECTOR=512
-  FIRST_LBA=34
-
-  SIZE=$(( MB*1024*1024 ))
-  OFFSET=$(( START*SECTOR ))
-  TOTAL=$(( SIZE-(FIRST_LBA*SECTOR) ))
-  LAST_LBA=$(( TOTAL/SECTOR ))
-  COUNT=$(( LAST_LBA-(START-1) ))
-
-  if ! truncate -s "$SIZE" "$IMG"; then
-    rm -f "$IMG"
-    error "Could not allocate space to create image $IMG ." && exit 11
+  # DEBUG logging goes only to the OpenCore log file on the EFI partition.
+  # Target 65 = logging (0x01) + file (0x40), deliberately excluding screen.
+  if enabled "$OPENCORE_DEBUG"; then
+    xmlstarlet ed -P -L \
+      -u "$debug/key[.='DisplayLevel']/following-sibling::integer[1]" -v 2147483714 \
+      -u "$debug/key[.='Target']/following-sibling::integer[1]" -v 65 \
+      "$CFG"
   fi
 
-  PART="/tmp/partition.fdisk"
+  # Show boot picker if requested
+  # Showing the picker also exposes auxiliary entries and extends the timeout
+  # so recovery and maintenance choices remain selectable.
+  if enabled "$PICKER"; then
+    xmlstarlet ed -P -L \
+      -r "$boot/key[.='ShowPicker']/following-sibling::*[1]" -v true \
+      -r "$boot/key[.='HideAuxiliary']/following-sibling::*[1]" -v false \
+      -u "$boot/key[.='Timeout']/following-sibling::integer[1]" -v 60 \
+      -u "$boot/key[.='PickerMode']/following-sibling::string[1]" -v Builtin \
+      "$CFG"
+  fi
 
-  {       echo "label: gpt"
-          echo "label-id: 1ACB1E00-3B8F-4B2A-86A4-D99ED21DCAEB"
-          echo "device: $FILE"
-          echo "unit: sectors"
-          echo "first-lba: $FIRST_LBA"
-          echo "last-lba: $LAST_LBA"
-          echo "sector-size: $SECTOR"
-          echo ""
-          echo "${FILE}1 : start=$START, size=$COUNT, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=05157F6E-0AE8-4D1A-BEA5-AC172453D02C, name=\"primary\""
+  return 0
+}
 
-  } > "$PART"
+checkGeneratedIdentity() {
 
-  sfdisk -q "$IMG" < "$PART"
-  echo "drive c: file=\"$IMG\" partition=0 offset=$OFFSET" > /etc/mtools.conf
+  if [[ ! "$SN" =~ ^[A-Z0-9]{11,12}$ ]]; then
+    error "Generated serial has unexpected format: $SN" && exit 12
+  fi
 
-  mformat -F -M "$SECTOR" -c "$CLUSTER" -T "$COUNT" -v "EFI" "C:"
-  mcopy -bspmQ "$OUT/EFI" "C:"
+  if [[ ! "$MLB" =~ ^[A-Z0-9]{13,17}$ ]]; then
+    error "Generated board serial has unexpected format: $MLB" && exit 12
+  fi
+
+  if [[ ! "$UUID" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
+    error "Generated UUID has unexpected format: $UUID" && exit 12
+  fi
+
+  if [[ ! "$ROM" =~ ^[0-9a-f]{12}$ ]]; then
+    error "Generated ROM has unexpected format: $ROM" && exit 12
+  fi
+
+  return 0
+}
+
+checkOpenCoreConfig() {
+
+  if [ ! -s "$CFG" ]; then
+    error "OpenCore config.plist is missing or empty!" && exit 12
+  fi
+
+  # Parse the completed plist and verify typed values; successful text
+  # substitutions alone do not prove the generated config is valid.
+  local path='/plist/dict/key[.="PlatformInfo"]/following-sibling::dict[1]/key[.="Generic"]/following-sibling::dict[1]'
+  local values model serial board uuid rom_type rom
+
+  if ! xmlstarlet val -q "$CFG" 2>/dev/null; then
+    error "OpenCore config.plist does not contain the generated machine identity!" && exit 12
+  fi
+
+  if ! values=$(xmlstarlet sel -T -t \
+      -v "$path/key[.='SystemProductName']/following-sibling::*[1]" -n \
+      -v "$path/key[.='SystemSerialNumber']/following-sibling::*[1]" -n \
+      -v "$path/key[.='MLB']/following-sibling::*[1]" -n \
+      -v "$path/key[.='SystemUUID']/following-sibling::*[1]" -n \
+      -v "name($path/key[.='ROM']/following-sibling::*[1])" -n \
+      -v "$path/key[.='ROM']/following-sibling::*[1]" \
+      "$CFG" 2>/dev/null); then
+    error "OpenCore config.plist does not contain the generated machine identity!" && exit 12
+  fi
+
+  {
+    IFS= read -r model
+    IFS= read -r serial
+    IFS= read -r board
+    IFS= read -r uuid
+    IFS= read -r rom_type
+    IFS= read -r rom
+  } <<< "$values"
+
+  rom=$(printf '%s' "$rom" | tr -d '[:space:]')
+
+  if [ "$model" != "$MODEL" ] ||
+     [ "$serial" != "$SN" ] ||
+     [ "$board" != "$MLB" ] ||
+     [ "$uuid" != "$UUID" ] ||
+     [ "$rom_type" != "data" ] ||
+     [ "$rom" != "$(printf '%s' "$ROM" | xxd -r -p | base64 | tr -d '[:space:]')" ]; then
+    error "OpenCore config.plist does not contain the generated machine identity!" && exit 12
+  fi
+
+  return 0
+}
+
+addVmHideKext() {
+
+  # Add kext to disable VM detection
+  local kexts="$EFI_DIR/OC/Kexts"
+
+  if ! 7z x /vmh.zip -o"$OUT/kext" > /dev/null; then
+    error "Failed to extract kext archive!" && exit 11
+  fi
+
+  mv "$OUT/kext/VMHide.kext" "$kexts"
+  rm -rf "$OUT/kext"
+
+  return 0
+}
+
+buildOpenCoreImage() {
+
+  local size_mb=256
+  local cluster_size=4
+  local start_sector=2048
+  local sector_size=512
+  local first_lba=34
+
+  msg="Creating OpenCore boot disk"
+  info "$msg..." && html "$msg..."
+
+  # Construct a fixed-size GPT disk containing one FAT32 EFI System
+  # Partition, which firmware can boot without a loop device.
+  local image_size=$(( size_mb*1024*1024 ))
+  local partition_offset=$(( start_sector*sector_size ))
+  local usable_size=$(( image_size-(first_lba*sector_size) ))
+  local last_lba=$(( usable_size/sector_size ))
+  local sector_count=$(( last_lba-(start_sector-1) ))
+
+  if ! truncate -s "$image_size" "$IMG"; then
+    rm -f "$IMG"
+    error "Could not allocate space to create image $IMG." && exit 11
+  fi
+
+  local partition_file="/tmp/partition.fdisk"
+
+  {
+    echo "label: gpt"
+    echo "label-id: 1ACB1E00-3B8F-4B2A-86A4-D99ED21DCAEB"
+    echo "device: $FILE"
+    echo "unit: sectors"
+    echo "first-lba: $first_lba"
+    echo "last-lba: $last_lba"
+    echo "sector-size: $sector_size"
+    echo ""
+    echo "${FILE}1 : start=$start_sector, size=$sector_count, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=05157F6E-0AE8-4D1A-BEA5-AC172453D02C, name=\"primary\""
+  } > "$partition_file"
+
+  # Point mtools directly at the partition offset so the image can be
+  # formatted and populated inside an unprivileged container.
+  sfdisk -q "$IMG" < "$partition_file"
+  echo "drive c: file=\"$IMG\" partition=0 offset=$partition_offset" > /etc/mtools.conf
+
+  mformat -F -M "$sector_size" -c "$cluster_size" -T "$sector_count" -v "EFI" "C:"
+
+  msg="Copying OpenCore files to boot disk"
+  info "$msg..." && html "$msg..."
+
+  mcopy -bspmQ "$EFI_DIR" "C:"
 
   rm -rf "$OUT"
+
+  return 0
+}
+
+checkOpenCoreImage() {
+
+  if [ ! -s "$IMG" ]; then
+    rm -f "$IMG"
+    error "OpenCore image was not created or is empty!" && exit 11
+  fi
+
+  return 0
+}
+
+printMachineDetails() {
 
   info ""
   info "Model: $MODEL"
@@ -146,72 +432,137 @@ if [ ! -f "$IMG" ]; then
   info "Board: $MLB"
   info ""
 
-fi
+  return 0
+}
 
-BOOT_DRIVE_ID="OpenCore"
+openCoreSignature() {
 
-DISK_OPTS+=" -device virtio-blk-pci,drive=${BOOT_DRIVE_ID},bus=pcie.0,addr=0x5,bootindex=$BOOT_INDEX"
-DISK_OPTS+=" -drive file=$IMG,id=$BOOT_DRIVE_ID,format=raw,cache=unsafe,readonly=on,if=none"
+  local opencore template config vmhide source
+  local plist="/assets/config.plist"
 
-CPU_VENDOR=$(lscpu | awk '/Vendor ID/{print $3}')
-DEFAULT_FLAGS="vendor=GenuineIntel,vmware-cpuid-freq=on,-pdpe1gb"
+  [ -f "/custom.plist" ] && plist="/custom.plist"
+  source=$(openCoreSource)
 
-if [[ "$CPU_VENDOR" != "GenuineIntel" ]] || [[ "${KVM:-}" == [Nn]* ]]; then
-  [ -z "${CPU_MODEL:-}" ] && CPU_MODEL="Haswell-noTSX"
-  DEFAULT_FLAGS+=",+pcid,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+bmi1,+bmi2,+smep,+xsave,+xsavec,+xsaveopt,+xgetbv1,+movbe,+rdrand,check"
-fi
+  opencore=$(find "$source" -type f -exec sha256sum {} + | sort | sha256sum | awk '{print $1}') || return 1
+  template=$(sha256sum /opencore.iso | awk '{print $1}') || return 1
+  config=$(sha256sum "$plist" | awk '{print $1}') || return 1
+  vmhide=$(sha256sum /vmh.zip | awk '{print $1}') || return 1
 
-if [ -z "${CPU_FLAGS:-}" ]; then
-  CPU_FLAGS="$DEFAULT_FLAGS"
-else
-  CPU_FLAGS="$DEFAULT_FLAGS,$CPU_FLAGS"
-fi
+  # Hash every generated setting and source file that changes OpenCore contents;
+  # an unchanged signature allows the persistent boot image to be reused safely.
+  {
+    echo "MODEL=$MODEL"
+    echo "SN=$SN"
+    echo "MLB=$MLB"
+    echo "UUID=$UUID"
+    echo "MAC=$MAC"
+    echo "WIDTH=$WIDTH"
+    echo "HEIGHT=$HEIGHT"
+    echo "PICKER=$PICKER"
+    echo "OPENCORE=$opencore"
+    echo "TEMPLATE=$template"
+    echo "DEBUG=$OPENCORE_DEBUG"
+    echo "PLIST=$config"
+    echo "VMHIDE=$vmhide"
+  } | sha256sum | awk '{print $1}'
 
-SM_BIOS=""
-CLOCKSOURCE="tsc"
-[[ "${ARCH,,}" == "arm64" ]] && CLOCKSOURCE="arch_sys_counter"
-CLOCK="/sys/devices/system/clocksource/clocksource0/current_clocksource"
+  return 0
+}
 
-if [ ! -f "$CLOCK" ]; then
-  warn "file \"$CLOCK\" cannot not found?"
-else
-  result=$(<"$CLOCK")
-  result="${result//[![:print:]]/}"
-  case "${result,,}" in
-    "${CLOCKSOURCE,,}" ) ;;
-    "kvm-clock" )
-      if [[ "$CPU_VENDOR" != "GenuineIntel" ]] && [[ "${CPU_CORES,,}" == "2" ]]; then
-        warn "Restricted processor to a single core because nested KVM virtualization was detected!"
-        CPU_CORES="1"
-      else
-        warn "Nested KVM virtualization detected, this might cause issues running macOS!"
-      fi ;;
-    "hyperv_clocksource_tsc_page" ) info "Nested Hyper-V virtualization detected, this might cause issues running macOS!" ;;
-    "hpet" ) warn "unsupported clock source ﻿detected﻿: '$result'. Please﻿ ﻿set host clock source to '$CLOCKSOURCE', otherwise it will cause issues running macOS!" ;;
-    *) warn "unexpected clock source ﻿detected﻿: '$result'. Please﻿ ﻿set host clock source to '$CLOCKSOURCE', otherwise it will cause issues running macOS!" ;;
-  esac
-fi
+prepareOpenCoreImage() {
 
-case "$CPU_CORES" in
-  "" | "0" | "3" ) CPU_CORES="2" ;;
-  "5" ) CPU_CORES="4" ;;
-  "9" ) CPU_CORES="8" ;;
-esac
+  local target="$STORAGE/boot.img"
+  local current previous signature
 
-case "$CPU_CORES" in
-  "1" | "2" | "4" | "8" ) SMP="$CPU_CORES,sockets=1,dies=1,cores=$CPU_CORES,threads=1" ;;
-  "6" | "7" ) SMP="$CPU_CORES,sockets=3,dies=1,cores=2,threads=1" ;;
-  "10" | "11" ) SMP="$CPU_CORES,sockets=5,dies=1,cores=2,threads=1" ;;
-  "12" | "13" ) SMP="$CPU_CORES,sockets=3,dies=1,cores=4,threads=1" ;;
-  "14" | "15" ) SMP="$CPU_CORES,sockets=7,dies=1,cores=2,threads=1" ;;
-  "16" | "32" | "64" ) SMP="$CPU_CORES,sockets=1,dies=1,cores=$CPU_CORES,threads=1" ;;
-  *)
-    error "Invalid amount of CPU_CORES, value \"${CPU_CORES}\" is not a power of 2!" && exit 35
-    ;;
-esac
+  OPENCORE_DEBUG="$DEBUG"
 
-USB="nec-usb-xhci,id=xhci"
-USB+=" -device usb-kbd,bus=xhci.0"
-USB+=" -global nec-usb-xhci.msi=off"
+  signature=$(stateFile "sig" "boot") || exit 11
+  current=$(openCoreSignature)
+  previous=$(readState "sig" "boot") || exit 11
+
+  # Rebuild when generated settings or any source used to build OpenCore
+  # differs from the stored boot-image signature.
+  if [ -s "$target" ] && [ "$previous" = "$current" ]; then
+    IMG="$target"
+    return 0
+  fi
+
+  if [ -s "$target" ]; then
+    msg="Rebuilding OpenCore boot image due to configuration changes..."
+  else
+    msg="Building OpenCore boot image"
+  fi
+
+  info "$msg..." && html "$msg..."
+
+  FILE="OpenCore.img"
+  IMG="/tmp/$FILE"
+  rm -f "$IMG"
+
+  extractOpenCore
+  checkOpenCoreFiles
+  configureOpenCorePlist
+  checkGeneratedIdentity
+  checkOpenCoreConfig
+  addVmHideKext
+  checkOpenCoreFiles
+  buildOpenCoreImage
+  checkOpenCoreImage
+  printMachineDetails
+
+  msg="Saving OpenCore boot image"
+  info "$msg..." && html "$msg..."
+
+  # Publish the completed image first and record its signature only afterward,
+  # preventing a failed build from being treated as current.
+  if ! mv -f "$IMG" "$target"; then
+    rm -f "$IMG" "$signature"
+    error "Failed to move OpenCore image to $target" && exit 11
+  fi
+
+  if [ ! -s "$target" ]; then
+    rm -f "$target" "$signature"
+    error "OpenCore image is missing after moving to $target" && exit 11
+  fi
+
+  IMG="$target"
+
+  if ! writeState "sig" "$current" "boot"; then
+    error "Failed to write OpenCore image signature to $signature" && exit 11
+  fi
+
+  return 0
+}
+
+msg="Configuring boot..."
+html "$msg"
+enabled "$DEBUG" && echo "$msg"
+
+selectOvmfFiles
+clearNvram
+
+BOOT_OPTS+=" -rtc base=utc"
+BOOT_OPTS+=" -smbios type=2"
+
+# Disable firmware sleep states and bridge hotplug behavior that macOS does
+# not handle reliably on the emulated ICH9 platform.
+BOOT_OPTS+=" -global ICH9-LPC.disable_s3=1"
+BOOT_OPTS+=" -global ICH9-LPC.disable_s4=1"
+BOOT_OPTS+=" -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"
+
+# Decode the Apple SMC key at runtime rather than storing it as plain text.
+osk=$(echo "bheuneqjbexolgurfrjbeqfthneqrqcyrnfrqbagfgrny(p)NccyrPbzchgreVap" | tr 'A-Za-z' 'N-ZA-Mn-za-m')
+BOOT_OPTS+=" -device isa-applesmc,osk=$osk"
+
+# OVMF
+prepareUefiRom
+prepareUefiVars
+addOvmfOptions
+
+prepareOpenCoreImage
+
+setOwner "$IMG" || error "Failed to set the owner for \"$IMG\" !"
+
+DISK_OPTS+=$(createDevice "$IMG" "blk" "$BOOT_INDEX" "0x5" "raw" "" "" "OpenCore")
 
 return 0

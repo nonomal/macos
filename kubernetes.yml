@@ -18,6 +18,8 @@ metadata:
     name: macos
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: macos
@@ -31,7 +33,7 @@ spec:
         image: dockurr/macos
         env:
         - name: VERSION
-          value: "13"
+          value: "15"
         - name: DISK_SIZE
           value: "64G"
         ports:
@@ -60,6 +62,7 @@ spec:
           claimName: macos-pvc
       - hostPath:
           path: /dev/kvm
+          type: CharDevice
         name: dev-kvm
       - hostPath:
           path: /dev/net/tun
